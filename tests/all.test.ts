@@ -1,4 +1,4 @@
-import { EN, ZH, resolveLang, t } from "../src/i18n";
+import { EN, ZH, describeDavFailure, resolveLang, t } from "../src/i18n";
 import { base64Encode } from "../src/base64";
 import {
   connectionId,
@@ -60,6 +60,17 @@ eq(t("connect"), "Connect", "t defaults to english without IINA locale");
 (Object.keys(EN) as (keyof typeof EN)[]).forEach((key) => {
   assert(typeof ZH[key] === "string" && ZH[key].length > 0, "zh has " + key);
 });
+eq(
+  describeDavFailure(0, "curl: (28) Operation timed out after 30005 milliseconds with 0 bytes received"),
+  EN.errTimeout,
+  "listing timeout is not a connect error",
+);
+eq(
+  describeDavFailure(0, "curl: (28) Connection timed out after 15001 milliseconds"),
+  EN.errConnect,
+  "connection timed out stays a connect error",
+);
+eq(describeDavFailure(0, "Failed to connect: Connection refused"), EN.errConnect, "connection refused");
 
 eq(normalizePath(""), "/", "empty path");
 eq(normalizePath("webdav"), "/webdav", "relative path");

@@ -25,6 +25,7 @@ export const EN = {
     "Certificate verification failed. For a self-signed certificate, enable Allow self-signed certificates.",
   errHost: "Could not resolve the host name.",
   errConnect: "Could not reach the server. Check the address and port.",
+  errTimeout: "Listing timed out. The server is up; this folder is too slow to list.",
   errHttp: "The server returned HTTP {status}.",
   errFailed: "Connection failed.",
   curlExit: "curl exit code {status}",
@@ -83,6 +84,7 @@ export const ZH: { [K in MessageKey]: string } = {
   errCert: "证书校验失败。若使用自签证书，请勾选「允许自签证书」。",
   errHost: "无法解析主机名。",
   errConnect: "无法连接服务器，请检查地址和端口。",
+  errTimeout: "列目录超时。服务器正常，这个目录列出太慢。",
   errHttp: "服务器返回 HTTP {status}。",
   errFailed: "连接失败。",
   curlExit: "curl 退出码 {status}",
@@ -157,6 +159,19 @@ export function pluginLang(): "zh" | "en" {
 export function t(key: MessageKey, vars?: Record<string, string | number>): string {
   const table = pluginLang() === "zh" ? ZH : EN;
   return interpolate(table[key] || EN[key], vars);
+}
+
+export function describeDavFailure(status: number, stderr: string): string {
+  if (status === 401) return t("err401");
+  if (status === 403) return t("err403");
+  if (status === 404) return t("err404");
+  if (status === 405) return t("err405");
+  if (/SSL|certificate|self signed/i.test(stderr)) return t("errCert");
+  if (/Could not resolve host/i.test(stderr)) return t("errHost");
+  if (/Operation timed out/i.test(stderr)) return t("errTimeout");
+  if (/Connection refused|timed out|Timeout/i.test(stderr)) return t("errConnect");
+  if (status) return t("errHttp", { status });
+  return stderr.trim() || t("errFailed");
 }
 
 export function allStrings(): Record<MessageKey, string> {

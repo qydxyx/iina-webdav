@@ -1,6 +1,6 @@
 import { base64Encode } from "./base64";
 import { debug, error as logError, warn } from "./debug";
-import { t } from "./i18n";
+import { describeDavFailure, t } from "./i18n";
 import { MAX_DIR_DEPTH, MAX_PLAYLIST_ITEMS, isMediaFile } from "./media";
 import { collectionUrl, mediaUrl, normalizePath } from "./paths";
 import { parsePropfindXml } from "./parse-propfind";
@@ -32,8 +32,11 @@ function curlArgs(cfg: ConnectionConfig, password: string, url: string, bodyPath
   const args = [
     "-sS",
     "-g",
+    "--connect-timeout",
+    "15",
+    // shortcut: 120s listing cap, raise if AList/115 folders still time out
     "--max-time",
-    "30",
+    "120",
     "-X",
     "PROPFIND",
     "-H",
@@ -65,18 +68,6 @@ function splitCurlOutput(stdout: string): { body: string; status: number } {
   return { body, status: isNaN(status) ? 0 : status };
 }
 
-function describeFailure(status: number, stderr: string): string {
-  if (status === 401) return t("err401");
-  if (status === 403) return t("err403");
-  if (status === 404) return t("err404");
-  if (status === 405) return t("err405");
-  if (/SSL|certificate|self signed/i.test(stderr)) return t("errCert");
-  if (/Could not resolve host/i.test(stderr)) return t("errHost");
-  if (/Connection refused|timed out|Timeout/i.test(stderr)) return t("errConnect");
-  if (status) return t("errHttp", { status });
-  return stderr.trim() || t("errFailed");
-}
-
 export async function listDirectory(
   cfg: ConnectionConfig,
   path: string,
@@ -92,14 +83,14 @@ export async function listDirectory(
   const result = await utils.exec("/usr/bin/curl", curlArgs(cfg, password, url, bodyPath));
   if (result.status !== 0 && !result.stdout) {
     logError("curl failed", result.status, result.stderr);
-    throw new WebDavError(describeFailure(0, result.stderr || t("curlExit", { status: result.status })));
+    throw new WebDavError(describeDavFailure(0, result.stderr || t("curlExit", { status: result.status })));
   }
 
   const { body, status } = splitCurlOutput(result.stdout || "");
   debug("PROPFIND result", { url, curl: result.status, http: status, bytes: (body || "").length });
   if (status !== 207 && status !== 200) {
     warn("PROPFIND http", status, (result.stderr || body || "").slice(0, 300));
-    throw new WebDavError(describeFailure(status, result.stderr || body), status);
+    throw new WebDavError(describeDavFailure(status, result.stderr || body), status);
   }
 
   const items = parsePropfindXml(body, collectionUrl(cfg, "/").replace(/\/$/, ""), listedPath);
