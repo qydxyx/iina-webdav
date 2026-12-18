@@ -1,14 +1,23 @@
 import { base64Encode } from "./base64";
-import { isUsableConnection, loadConnection, loadPassword, sanitize } from "./connections";
+import { connectionId, isUsableConnection, loadConnection, loadPassword, sanitize } from "./connections";
 import { debug, describeConn, error as logError, warn } from "./debug";
-import { t } from "./i18n";
-import { authenticatedStreamUrl, stripPlaybackWrapper, titleFromUrl, urlBelongsTo } from "./paths";
-import type { ConnectionConfig, PlaylistEntry, PlayRequest } from "./types";
+import { pluginLang, t } from "./i18n";
+import { isPlaylistFile } from "./media";
+import { authenticatedStreamUrl, normalizePath, parentPath, stripPlaybackWrapper, titleFromUrl, urlBelongsTo, urlToPath } from "./paths";
+import { matchSubtitles, parsePreferredLangs, snapshotDirectory, tempSubtitlePath } from "./subtitles";
+import { downloadFile, listDirectory } from "./webdav";
+import type { ConnectionConfig, DirMediaSnapshot, PlaylistEntry, PlayRequest } from "./types";
 
 const { core, event, file, global, mpv, playlist, utils } = iina;
 
+const DIR_CACHE_TTL_MS = 10 * 60 * 1000;
+const DIR_CACHE_MAX = 128;
+
 let connection: ConnectionConfig | null = loadConnection();
 let password = connection ? loadPassword(connection) : "";
+let subtitleLoadSeq = 0;
+let tempSubFiles: string[] = [];
+const dirCache = new Map<string, { snapshot: DirMediaSnapshot; at: number }>();
 
 function incomingKeys(value: unknown): string {
   if (!value || typeof value !== "object") return typeof value;
@@ -156,11 +165,155 @@ function entriesFrom(data: PlayRequest): PlaylistEntry[] {
   }));
 }
 
+function dirCacheKey(cfg: ConnectionConfig, dirPath: string): string {
+  return `${connectionId(cfg)}|${normalizePath(dirPath)}`;
+}
+
+function cacheDirSnapshot(cfg: ConnectionConfig, dirPath: string, snapshot: DirMediaSnapshot): void {
+  const key = dirCacheKey(cfg, dirPath);
+  if (dirCache.has(key)) dirCache.delete(key);
+  dirCache.set(key, { snapshot, at: Date.now() });
+  while (dirCache.size > DIR_CACHE_MAX) {
+    const oldest = dirCache.keys().next().value;
+    if (oldest === undefined) break;
+    dirCache.delete(oldest);
+  }
+}
+
+function getCachedDirSnapshot(cfg: ConnectionConfig, dirPath: string): DirMediaSnapshot | null {
+  const key = dirCacheKey(cfg, dirPath);
+  const entry = dirCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at > DIR_CACHE_TTL_MS) {
+    dirCache.delete(key);
+    return null;
+  }
+  return entry.snapshot;
+}
+
+function seedDirSnapshots(cfg: ConnectionConfig, raw?: Record<string, DirMediaSnapshot>): void {
+  if (!raw || typeof raw !== "object") return;
+  for (const dirPath of Object.keys(raw)) {
+    const entry = raw[dirPath];
+    if (!entry || !Array.isArray(entry.subtitles) || !Array.isArray(entry.videos)) continue;
+    cacheDirSnapshot(cfg, dirPath, {
+      subtitles: entry.subtitles.map((p) => String(p)),
+      videos: entry.videos.map((p) => String(p)),
+    });
+  }
+}
+
+function deleteTempFile(virtPath: string): void {
+  try {
+    if (file.exists(virtPath)) file.delete(virtPath);
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
+function cleanupTempSubtitles(): void {
+  if (tempSubFiles.length === 0) return;
+  const stale = tempSubFiles;
+  tempSubFiles = [];
+  for (const virtPath of stale) {
+    deleteTempFile(virtPath);
+  }
+}
+
+function currentPlaybackUrl(eventUrl?: string): string {
+  if (eventUrl) return eventUrl;
+  try {
+    if (core.status && core.status.url) return core.status.url;
+  } catch {
+    // ignore
+  }
+  try {
+    return mpv.getString("path") || "";
+  } catch {
+    return "";
+  }
+}
+
+function preferredSubtitleLangs(): string[] {
+  let slang = "";
+  try {
+    slang = mpv.getString("slang") || "";
+  } catch {
+    slang = "";
+  }
+  return parsePreferredLangs(slang, pluginLang());
+}
+
+async function loadSubtitlesForUrl(rawUrl: string): Promise<void> {
+  const seq = ++subtitleLoadSeq;
+  cleanupTempSubtitles();
+  try {
+    const publicUrl = stripPlaybackWrapper(rawUrl);
+    const cfg = isUsableConnection(connection) ? connection : loadConnection();
+    if (!publicUrl || !isUsableConnection(cfg) || !urlBelongsTo(publicUrl, cfg)) return;
+
+    const videoPath = urlToPath(publicUrl);
+    if (!videoPath || videoPath === "/" || isPlaylistFile(videoPath)) return;
+
+    const videoDir = parentPath(videoPath);
+    const secret = currentPassword(cfg);
+    let snapshot = getCachedDirSnapshot(cfg, videoDir);
+    if (!snapshot) {
+      try {
+        const items = await listDirectory(cfg, videoDir, secret);
+        snapshot = snapshotDirectory(videoDir, items);
+        cacheDirSnapshot(cfg, videoDir, snapshot);
+      } catch (error) {
+        warn("subtitle list failed", videoDir, String(error));
+        return;
+      }
+    }
+
+    if (seq !== subtitleLoadSeq) return;
+    const matches = matchSubtitles(videoPath, snapshot, preferredSubtitleLangs());
+    if (matches.length === 0) {
+      debug("subtitles none", videoPath);
+      return;
+    }
+
+    debug("subtitles matched", videoPath, matches.map((m) => m.name).join(", "));
+    let added = 0;
+    for (let i = 0; i < matches.length; i++) {
+      if (seq !== subtitleLoadSeq) return;
+      const sub = matches[i];
+      const virt = tempSubtitlePath(seq, i, sub.name);
+      const res = await downloadFile(cfg, sub.path, secret, virt);
+      if (seq !== subtitleLoadSeq) {
+        deleteTempFile(virt);
+        return;
+      }
+      if (!res.ok) continue;
+
+      tempSubFiles.push(virt);
+      const localPath = utils.resolvePath(virt);
+      const flag = added === 0 ? "select" : "auto";
+      const args = sub.lang ? [localPath, flag, sub.name, sub.lang] : [localPath, flag, sub.name];
+      try {
+        mpv.command("sub-add", args);
+        added += 1;
+        debug("sub-add", sub.name, flag, sub.lang || "-");
+      } catch (error) {
+        warn("sub-add failed", sub.name, String(error));
+      }
+    }
+  } catch (error) {
+    warn("subtitle load failed", String(error));
+  }
+}
+
 function takePlayRequest(data: PlayRequest): PlaylistEntry[] {
   if (data && data.connection) applyConnection(data.connection, data.password);
   const cfg = isUsableConnection(connection) ? connection : loadConnection();
   const secret = cfg ? currentPassword(cfg, data && data.password) : "";
-  if (isUsableConnection(cfg)) applyAuthHeaders(cfg, secret);
+  if (isUsableConnection(cfg)) {
+    applyAuthHeaders(cfg, secret);
+    if (data && data.dirSnapshots) seedDirSnapshots(cfg, data.dirSnapshots);
+  }
   return entriesFrom(data);
 }
 
@@ -247,10 +400,19 @@ if (isUsableConnection(connection)) {
   preferFastStart();
 }
 hello();
+event.on("iina.file-loaded", (url) => {
+  void loadSubtitlesForUrl(currentPlaybackUrl(url));
+});
+event.on("mpv.end-file", () => {
+  subtitleLoadSeq += 1;
+  cleanupTempSubtitles();
+});
 event.on("iina.window-loaded", hello);
 event.on("iina.window-main.changed", (status) => {
   if (status) hello();
 });
 event.on("iina.window-did-close", () => {
+  subtitleLoadSeq += 1;
+  cleanupTempSubtitles();
   global.postMessage("player-gone", {});
 });

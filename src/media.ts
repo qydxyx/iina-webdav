@@ -1,4 +1,4 @@
-const MEDIA_EXT = new Set([
+const VIDEO_EXT = new Set([
   "mkv",
   "mp4",
   "m4v",
@@ -17,6 +17,9 @@ const MEDIA_EXT = new Set([
   "rm",
   "3gp",
   "ogv",
+]);
+
+const AUDIO_EXT = new Set([
   "mp3",
   "flac",
   "m4a",
@@ -28,9 +31,11 @@ const MEDIA_EXT = new Set([
   "ape",
   "aiff",
   "aif",
-  "m3u",
-  "m3u8",
 ]);
+
+const PLAYLIST_EXT = new Set(["m3u", "m3u8"]);
+
+const SUBTITLE_EXT = new Set(["srt", "ass"]);
 
 export const MAX_DIR_DEPTH = 8;
 export const MAX_PLAYLIST_ITEMS = 2000;
@@ -43,7 +48,21 @@ export function extensionOf(name: string): string {
 }
 
 export function isMediaFile(name: string): boolean {
-  return MEDIA_EXT.has(extensionOf(name));
+  const ext = extensionOf(name);
+  return VIDEO_EXT.has(ext) || AUDIO_EXT.has(ext) || PLAYLIST_EXT.has(ext);
+}
+
+export function isVideoFile(name: string): boolean {
+  return VIDEO_EXT.has(extensionOf(name));
+}
+
+export function isPlaylistFile(name: string): boolean {
+  return PLAYLIST_EXT.has(extensionOf(name));
+}
+
+export function isSubtitleFile(name: string): boolean {
+  const base = name.split("/").pop() || name;
+  return !isHiddenName(base) && SUBTITLE_EXT.has(extensionOf(base));
 }
 
 export function isHiddenName(name: string): boolean {

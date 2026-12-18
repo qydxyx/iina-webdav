@@ -4,9 +4,11 @@ import { describeDavFailure, t } from "./i18n";
 import { MAX_DIR_DEPTH, MAX_PLAYLIST_ITEMS, isMediaFile } from "./media";
 import { collectionUrl, mediaUrl, normalizePath } from "./paths";
 import { parsePropfindXml } from "./parse-propfind";
-import type { ConnectionConfig, DavItem } from "./types";
+import { curlConfigUserLine, snapshotDirectory } from "./subtitles";
+import type { ConnectionConfig, DavItem, DirMediaSnapshot } from "./types";
 
-const { file, utils } = iina;
+const MAX_SUBTITLE_BYTES = 52428800; // 50 MB safety cap
+const MAX_SNAPSHOT_DIRS = 128;
 
 const PROPFIND_BODY = `<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:">
@@ -73,6 +75,7 @@ export async function listDirectory(
   path: string,
   password: string,
 ): Promise<DavItem[]> {
+  const { file, utils } = iina;
   const listedPath = normalizePath(path);
   const url = collectionUrl(cfg, listedPath);
   const bodyFile = "@tmp/propfind.xml";
@@ -98,13 +101,96 @@ export async function listDirectory(
   return items;
 }
 
+export interface DownloadResult {
+  ok: boolean;
+  status: number;
+  bytes: number;
+}
+
+function safeDelete(virtPath: string): void {
+  try {
+    if (iina.file.exists(virtPath)) iina.file.delete(virtPath);
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+export function parseDownloadMetrics(stdout: string): { status: number; bytes: number } {
+  const trimmed = (stdout || "").trim();
+  const idx = trimmed.lastIndexOf(":");
+  if (idx < 0) return { status: 0, bytes: 0 };
+  const status = parseInt(trimmed.slice(0, idx), 10);
+  const bytes = parseInt(trimmed.slice(idx + 1), 10);
+  return {
+    status: isNaN(status) ? 0 : status,
+    bytes: isNaN(bytes) ? 0 : bytes,
+  };
+}
+
+export async function downloadFile(
+  cfg: ConnectionConfig,
+  path: string,
+  password: string,
+  destVirtPath: string,
+): Promise<DownloadResult> {
+  const { file, utils } = iina;
+  const url = mediaUrl(cfg, path);
+  const destPath = utils.resolvePath(destVirtPath);
+  const args = [
+    "-sS",
+    "-g",
+    "-L",
+    "--connect-timeout",
+    "15",
+    "--max-time",
+    "30",
+    "--max-filesize",
+    String(MAX_SUBTITLE_BYTES),
+    "-o",
+    destPath,
+    "-w",
+    "%{http_code}:%{size_download}",
+    url,
+  ];
+  if (cfg.insecure) args.unshift("-k");
+
+  let authVirtPath = "";
+  if (cfg.username) {
+    authVirtPath = `@tmp/webdav-auth-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.cfg`;
+    file.write(authVirtPath, curlConfigUserLine(cfg.username, password));
+    args.splice(args.length - 1, 0, "-K", utils.resolvePath(authVirtPath));
+  }
+
+  try {
+    debug("GET", url);
+    const result = await utils.exec("/usr/bin/curl", args);
+    const { status, bytes } = parseDownloadMetrics(result.stdout || "");
+    const ok = result.status === 0 && status >= 200 && status < 300 && bytes > 0 && file.exists(destVirtPath);
+    if (!ok) {
+      warn("download failed", { path, curl: result.status, http: status, bytes, err: (result.stderr || "").slice(0, 200) });
+      safeDelete(destVirtPath);
+      return { ok: false, status, bytes };
+    }
+    debug("GET ok", path, bytes, "bytes");
+    return { ok: true, status, bytes };
+  } catch (error) {
+    warn("download error", path, String(error));
+    safeDelete(destVirtPath);
+    return { ok: false, status: 0, bytes: 0 };
+  } finally {
+    if (authVirtPath) safeDelete(authVirtPath);
+  }
+}
+
 export async function collectMedia(
   cfg: ConnectionConfig,
   path: string,
   password: string,
   recursive: boolean,
-): Promise<{ urls: string[]; truncated: boolean }> {
+): Promise<{ urls: string[]; truncated: boolean; dirSnapshots: Record<string, DirMediaSnapshot> }> {
   const urls: string[] = [];
+  const dirSnapshots: Record<string, DirMediaSnapshot> = {};
+  let snapshotCount = 0;
   let truncated = false;
 
   async function walk(dir: string, depth: number): Promise<void> {
@@ -113,6 +199,10 @@ export async function collectMedia(
       return;
     }
     const items = await listDirectory(cfg, dir, password);
+    if (snapshotCount < MAX_SNAPSHOT_DIRS) {
+      dirSnapshots[dir] = snapshotDirectory(dir, items);
+      snapshotCount += 1;
+    }
     const files = items.filter((item) => !item.isDir && isMediaFile(item.name));
     const dirs = items.filter((item) => item.isDir);
 
@@ -139,7 +229,7 @@ export async function collectMedia(
   debug("collectMedia start", path, recursive ? "recursive" : "flat");
   await walk(normalizePath(path), 1);
   debug("collectMedia done", urls.length, truncated ? "truncated" : "ok");
-  return { urls, truncated };
+  return { urls, truncated, dirSnapshots };
 }
 
 export { mediaUrl };

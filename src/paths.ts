@@ -42,13 +42,37 @@ export function parentPath(path: string): string {
 export function basename(path: string): string {
   const normalized = normalizePath(path);
   if (normalized === "/") return "/";
-  return decodeURIComponent(normalized.slice(normalized.lastIndexOf("/") + 1));
+  return normalized.slice(normalized.lastIndexOf("/") + 1);
 }
 
-export function hrefToPath(href: string, origin: string): string {
+function decodeSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+}
+
+function resolveDecodedSegments(base: string[], rawParts: string[]): string {
+  const out = base.slice();
+  for (const rawPart of rawParts) {
+    if (!rawPart) continue;
+    const part = decodeSegment(rawPart);
+    if (part === ".") continue;
+    if (part === "..") {
+      if (out.length > 0) out.pop();
+      continue;
+    }
+    out.push(part);
+  }
+  return out.length === 0 ? "/" : `/${out.join("/")}`;
+}
+
+export function hrefToPath(href: string, origin: string, basePath?: string): string {
   let value = (href || "").trim();
-  if (!value) return "/";
+  if (!value) return basePath ? normalizePath(basePath) : "/";
   value = value.split("?")[0].split("#")[0];
+  let baseSegments: string[] = [];
   if (/^https?:\/\//i.test(value)) {
     try {
       const url = parseUrl(value);
@@ -57,14 +81,16 @@ export function hrefToPath(href: string, origin: string): string {
       const idx = value.indexOf("/", value.indexOf("://") + 3);
       value = idx >= 0 ? value.slice(idx) : "/";
     }
-  }
-  try {
-    value = decodeURIComponent(value);
-  } catch {
-    // keep encoded path if it is malformed
+  } else if (!value.startsWith("/") && basePath) {
+    const normalizedBase = normalizePath(basePath);
+    baseSegments = normalizedBase === "/" ? [] : normalizedBase.slice(1).split("/");
   }
   void origin;
-  return normalizePath(value);
+  return resolveDecodedSegments(baseSegments, value.split("/"));
+}
+
+export function urlToPath(url: string): string {
+  return hrefToPath(stripPlaybackWrapper(url), "");
 }
 
 export function mediaUrl(cfg: ConnectionConfig, path: string): string {

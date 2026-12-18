@@ -43,9 +43,15 @@ export interface PlaylistEntry {
   title: string;
 }
 
+export interface DirMediaSnapshot {
+  subtitles: string[];
+  videos: string[];
+}
+
 export interface PlayRequest {
   items: PlaylistEntry[];
   mode: "play" | "append";
   connection?: ConnectionConfig;
   password?: string;
+  dirSnapshots?: Record<string, DirMediaSnapshot>;
 }

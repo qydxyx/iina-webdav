@@ -42,7 +42,7 @@ export function parsePropfindXml(xml: string, origin: string, listedPath: string
   for (const block of extractResponses(xml)) {
     const href = innerTag(block, "href");
     if (!href) continue;
-    const path = hrefToPath(href, origin);
+    const path = hrefToPath(href, origin, current);
     if (normalizePath(path) === current) continue;
 
     const display = innerTag(block, "displayname");

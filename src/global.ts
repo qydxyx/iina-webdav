@@ -16,8 +16,9 @@ import { debug, describeConn, error as logError, warn } from "./debug";
 import { allStrings, pluginLang, t } from "./i18n";
 import { formatModified, formatSize, isMediaFile } from "./media";
 import { basename, collectionUrl, mediaUrl, normalizePath, originOf, parentPath, parsePastedLocation, titleFromUrl } from "./paths";
+import { snapshotDirectory } from "./subtitles";
 import { collectMedia, listDirectory, WebDavError } from "./webdav";
-import type { ConnectionConfig, DavItem, PlaylistEntry, SavedConnection, SavedServerView } from "./types";
+import type { ConnectionConfig, DavItem, DirMediaSnapshot, PlaylistEntry, SavedConnection, SavedServerView } from "./types";
 
 const { global, menu, standaloneWindow } = iina;
 
@@ -29,6 +30,7 @@ const players = new Map<string, number>();
 let active: ConnectionConfig | null = null;
 let activePassword = "";
 let currentPath = "/";
+let currentDirSnapshot: { path: string; snapshot: DirMediaSnapshot } | null = null;
 
 function send(name: string, data?: unknown): void {
   standaloneWindow.postMessage(name, data);
@@ -87,12 +89,18 @@ function toEntries(urls: string[]): PlaylistEntry[] {
   return urls.map((url) => ({ url, title: titleFromUrl(url) }));
 }
 
-function playMessage(items: PlaylistEntry[], mode: "play" | "append", cfg: ConnectionConfig | null) {
+function playMessage(
+  items: PlaylistEntry[],
+  mode: "play" | "append",
+  cfg: ConnectionConfig | null,
+  dirSnapshots?: Record<string, DirMediaSnapshot>,
+) {
   return {
     items,
     mode,
     connection: cfg ? snapshotConnection(cfg) : undefined,
     password: cfg ? activePassword || loadPassword(cfg) : "",
+    dirSnapshots,
   };
 }
 
@@ -102,7 +110,11 @@ function broadcastConnection(cfg: ConnectionConfig): void {
   global.postMessage(null, "set-connection", connectionMessage(cfg));
 }
 
-async function dispatchPlay(items: PlaylistEntry[], mode: "play" | "append"): Promise<void> {
+async function dispatchPlay(
+  items: PlaylistEntry[],
+  mode: "play" | "append",
+  dirSnapshots?: Record<string, DirMediaSnapshot>,
+): Promise<void> {
   if (items.length === 0) throw new Error(t("noPlayableMedia"));
 
   const cfg = isUsableConnection(active) ? active : loadConnection();
@@ -129,13 +141,13 @@ async function dispatchPlay(items: PlaylistEntry[], mode: "play" | "append"): Pr
       if (target) postToPlayer(target, "set-connection", connectionMessage(cfg));
       global.postMessage(created, "set-connection", connectionMessage(cfg));
     }
-    const payload = playMessage(items, "play", cfg);
+    const payload = playMessage(items, "play", cfg, dirSnapshots);
     if (target) postToPlayer(target, "play", payload);
     global.postMessage(created, "play", payload);
     return;
   }
 
-  postToPlayer(target, mode === "play" ? "play" : "add-to-playlist", playMessage(items, mode, cfg));
+  postToPlayer(target, mode === "play" ? "play" : "add-to-playlist", playMessage(items, mode, cfg, dirSnapshots));
 }
 
 function serializeItems(items: DavItem[]) {
@@ -155,6 +167,7 @@ async function browse(path: string): Promise<void> {
   send("status", { text: t("listing"), error: false, loading: true });
   const items = await listDirectory(active, listed, activePassword);
   currentPath = listed;
+  currentDirSnapshot = { path: listed, snapshot: snapshotDirectory(listed, items) };
   send("listing", {
     path: listed,
     parent: listed === "/" ? null : parentPath(listed),
@@ -239,6 +252,7 @@ function attachWindowHandlers(): void {
       active = cfg;
       activePassword = password;
       currentPath = listed;
+      currentDirSnapshot = { path: listed, snapshot: snapshotDirectory(listed, items) };
       try {
         saveConnection(cfg);
         debug("connection saved");
@@ -293,7 +307,8 @@ function attachWindowHandlers(): void {
         return;
       }
       debug("play-item", data.path);
-      await dispatchPlay([{ url: mediaUrl(active, data.path), title: basename(data.path) }], "play");
+      const snapshots = currentDirSnapshot ? { [currentDirSnapshot.path]: currentDirSnapshot.snapshot } : undefined;
+      await dispatchPlay([{ url: mediaUrl(active, data.path), title: basename(data.path) }], "play", snapshots);
       send("status", { text: t("playbackStarted"), error: false, loading: false });
     } catch (error) {
       logError("play-item failed", errorText(error));
@@ -314,7 +329,8 @@ function attachWindowHandlers(): void {
         title: basename(path),
       }));
       debug("add-items", items.length);
-      await dispatchPlay(items, "append");
+      const snapshots = currentDirSnapshot ? { [currentDirSnapshot.path]: currentDirSnapshot.snapshot } : undefined;
+      await dispatchPlay(items, "append", snapshots);
       send("status", {
         text: t("addedItems", { count: items.length, title: items[0] ? items[0].title : "" }),
         error: false,
@@ -336,13 +352,13 @@ function attachWindowHandlers(): void {
         loading: true,
       });
       debug("add-folder", target, data.recursive ? "recursive" : "flat");
-      const { urls, truncated } = await collectMedia(active, target, activePassword, Boolean(data.recursive));
+      const { urls, truncated, dirSnapshots } = await collectMedia(active, target, activePassword, Boolean(data.recursive));
       if (urls.length === 0) {
         send("status", { text: t("noPlayableMedia"), error: true, loading: false });
         return;
       }
       const entries = toEntries(urls);
-      await dispatchPlay(entries, "append");
+      await dispatchPlay(entries, "append", dirSnapshots);
       send("status", {
         text: t(truncated ? "addedItemsTruncated" : "addedItems", {
           count: entries.length,
